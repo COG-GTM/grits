@@ -12,6 +12,11 @@ Introduce `TableCell` dataclass, reorganize grid conversion code, and add HTML-t
 - Renamed `utils.py` to `conversion.py` and moved grid conversion functions out of `grits.py` into it.
 - Renamed `cell_dicts` to `cell_list` throughout to reflect the shift to `TableCell` objects.
 
+### Security
+- `html_to_cell_list` now rejects HTML larger than `MAX_TABLE_HTML_BYTES`, cell spans that are not integers between 1 and `MAX_CELL_SPAN`, and tables larger than `MAX_GRID_ROWS` x `MAX_GRID_COLUMNS`, returning `None` as it already does for unparseable HTML. Previously a small input with large `rowspan`/`colspan` values could exhaust memory and CPU, and a non-numeric span raised an unhandled `ValueError`.
+- The grid conversion functions and the GriTS scorer raise `ValueError` for grids and cell text beyond the supported size bounds instead of performing unbounded work.
+- Untrusted HTML is now parsed with `defusedxml` instead of `xml.etree.ElementTree`.
+
 ## 0.5.0 (Unreleased)
 
 Major evaluator overhaul: simplify the interface, improve naming, add convenience functions, and switch to `pylcs`.

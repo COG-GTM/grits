@@ -1,9 +1,16 @@
 # Copyright 2025-present Kensho Technologies, LLC.
+import time
+
 import numpy as np
 import pytest
 
 from grits.bbox import BBox
 from grits.conversion import (
+    MAX_CELL_SPAN,
+    MAX_GRID_CELLS,
+    MAX_GRID_COLUMNS,
+    MAX_GRID_ROWS,
+    MAX_TABLE_HTML_BYTES,
     TableCell,
     cell_list_to_grid_con,
     cell_list_to_grid_loc,
@@ -12,6 +19,9 @@ from grits.conversion import (
     html_to_grids,
 )
 from grits.grits import (
+    MAX_SCORED_CELL_TEXT_LENGTH,
+    MAX_SCORED_GRID_CELLS,
+    MAX_SCORED_GRID_COLUMNS,
     GritsEvaluator,
     _GritsMetricEvaluator,
     compute_fscore,
@@ -1108,3 +1118,140 @@ class TestTableCell:
         cell = TableCell(row_nums=[0], column_nums=[0])
         with pytest.raises(AttributeError):
             cell.cell_text = "changed"
+
+
+class TestSpanLimits:
+    def test_span_bomb_is_rejected_without_allocating(self):
+        html = '<table><tr><td rowspan="999999999" colspan="999999999">x</td></tr></table>'
+        start = time.perf_counter()
+        assert html_to_cell_list(html) is None
+        assert html_to_grids(html) is None
+        assert time.perf_counter() - start < 5.0
+
+    def test_span_bomb_is_rejected_by_evaluator(self):
+        html = '<table><tr><td rowspan="999999999" colspan="999999999">x</td></tr></table>'
+        evaluator = GritsEvaluator()
+        with pytest.raises(ValueError, match="Failed to parse"):
+            evaluator.eval_htmls([html], ["<table><tr><td>A</td></tr></table>"])
+
+    def test_span_above_limit_is_rejected(self):
+        html = f'<table><tr><td colspan="{MAX_CELL_SPAN + 1}">x</td></tr></table>'
+        assert html_to_cell_list(html) is None
+
+    def test_span_at_limit_is_accepted(self):
+        html = f'<table><tr><td colspan="{MAX_CELL_SPAN}">x</td></tr></table>'
+        cell_list = html_to_cell_list(html)
+        assert cell_list is not None
+        assert len(cell_list[0].column_nums) == MAX_CELL_SPAN
+
+    def test_non_numeric_span_returns_none(self):
+        for html in (
+            '<table><tr><td colspan="abc">x</td></tr></table>',
+            '<table><tr><td rowspan="1e9">x</td></tr></table>',
+            '<table><tr><td colspan="">x</td></tr></table>',
+        ):
+            assert html_to_cell_list(html) is None
+            assert html_to_grids(html) is None
+
+    def test_negative_span_returns_none(self):
+        assert html_to_cell_list('<table><tr><td colspan="-1">x</td></tr></table>') is None
+        assert html_to_cell_list('<table><tr><td rowspan="0">x</td></tr></table>') is None
+
+    def test_oversized_html_returns_none(self):
+        cells = "<tr><td>x</td></tr>" * ((MAX_TABLE_HTML_BYTES // 19) + 1)
+        assert html_to_cell_list(f"<table>{cells}</table>") is None
+
+    def test_oversized_table_returns_none(self):
+        rows = "<tr><td>x</td></tr>" * (MAX_GRID_ROWS + 1)
+        assert html_to_cell_list(f"<table>{rows}</table>") is None
+
+    def test_oversized_cell_list_grid_raises(self):
+        cell_list = [TableCell(row_nums=[0], column_nums=[MAX_GRID_COLUMNS], cell_text="x")]
+        with pytest.raises(ValueError, match="exceeds the supported maximum"):
+            cell_list_to_grid_con(cell_list)
+        with pytest.raises(ValueError, match="exceeds the supported maximum"):
+            cell_list_to_grid_top(cell_list)
+
+    def test_oversized_cell_count_grid_raises(self):
+        num_rows = MAX_GRID_CELLS // 100 + 1
+        cell_list = [TableCell(row_nums=[num_rows - 1], column_nums=[99], cell_text="x")]
+        with pytest.raises(ValueError, match="exceeds the supported maximum"):
+            cell_list_to_grid_con(cell_list)
+
+
+class TestScorerLimits:
+    def test_oversized_grid_is_not_scored(self):
+        num_rows = 200
+        num_columns = MAX_SCORED_GRID_CELLS // num_rows + 1
+        grid = [["x"] * num_columns for _ in range(num_rows)]
+        start = time.perf_counter()
+        with pytest.raises(ValueError, match="exceeds the maximum scorable size"):
+            grits_con(grid, grid)
+        assert time.perf_counter() - start < 5.0
+
+    def test_too_many_columns_is_not_scored(self):
+        grid = [[[0, 0, 1, 1]] * (MAX_SCORED_GRID_COLUMNS + 1)]
+        with pytest.raises(ValueError, match="exceeds the maximum scorable size"):
+            grits_top(grid, grid)
+
+    def test_grid_at_cell_limit_is_scored(self):
+        num_rows = 100
+        grid = [["x"] * (MAX_SCORED_GRID_CELLS // num_rows) for _ in range(num_rows)]
+        fscore, precision, recall = grits_con(grid, grid)
+        assert (fscore, precision, recall) == (1.0, 1.0, 1.0)
+
+    def test_oversized_cell_text_is_not_scored(self):
+        grid = [["x" * (MAX_SCORED_CELL_TEXT_LENGTH + 1)]]
+        with pytest.raises(ValueError, match="exceeds the maximum scorable"):
+            grits_con(grid, [["x"]])
+
+    def test_cell_text_at_limit_is_scored(self):
+        grid = [["x" * MAX_SCORED_CELL_TEXT_LENGTH]]
+        assert grits_con(grid, grid) == (1.0, 1.0, 1.0)
+
+
+class TestScoringUnchangedForOrdinaryTables:
+    """Scores for ordinary tables must be identical to those produced before span limits."""
+
+    _TRUE_HTML = (
+        "<table><tr><td>Name</td><td>Score</td></tr><tr><td>Alice</td><td>95</td></tr></table>"
+    )
+    _PRED_HTML = (
+        "<table><tr><td>Name</td><td>Score</td></tr><tr><td>Alice</td><td>90</td></tr></table>"
+    )
+    _SPAN_HTML = "<table><tr><td rowspan='2'>A</td><td>B</td></tr><tr><td>C</td></tr></table>"
+
+    def test_grids_unchanged(self):
+        assert html_to_grids(self._SPAN_HTML) == {
+            "con": [["A", "B"], ["A", "C"]],
+            "top": [[[0, 0, 1, 2], [0, 0, 1, 1]], [[0, -1, 1, 1], [0, 0, 1, 1]]],
+        }
+
+    def test_scores_unchanged(self):
+        true_grids = html_to_grids(self._TRUE_HTML)
+        pred_grids = html_to_grids(self._PRED_HTML)
+        span_grids = html_to_grids(self._SPAN_HTML)
+        assert grits_top(true_grids["top"], pred_grids["top"]) == (1.0, 1.0, 1.0)
+        assert grits_con(true_grids["con"], pred_grids["con"]) == (0.875, 0.875, 0.875)
+        assert grits_top(true_grids["top"], span_grids["top"]) == (0.75, 0.75, 0.75)
+        assert grits_con(true_grids["con"], span_grids["con"]) == (
+            0.08333333333333333,
+            0.08333333333333333,
+            0.08333333333333333,
+        )
+
+    def test_evaluator_results_unchanged(self):
+        evaluator = GritsEvaluator()
+        evaluator.eval_htmls([self._TRUE_HTML, self._SPAN_HTML], [self._PRED_HTML, self._SPAN_HTML])
+        assert evaluator.compute_grits() == {
+            "grits_con": 0.9375,
+            "grits_con_precision": 0.9375,
+            "grits_con_recall": 0.9375,
+            "grits_con_cell_exact_match_accuracy": 0.875,
+            "grits_con_grid_exact_match_accuracy": 0.5,
+            "grits_top": 1.0,
+            "grits_top_precision": 1.0,
+            "grits_top_recall": 1.0,
+            "grits_top_cell_exact_match_accuracy": 1.0,
+            "grits_top_grid_exact_match_accuracy": 1.0,
+        }
