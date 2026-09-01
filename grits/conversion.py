@@ -95,6 +95,8 @@ def html_to_cell_list(table_html: str) -> list[TableCell] | None:
 
     occupied_columns_by_row: defaultdict[int, set[int]] = defaultdict(set)
     current_row = -1
+    max_row_num = -1
+    max_column_num = -1
 
     # DFS traversal of the HTML tree to extract cell (td/th) elements
     stack = []
@@ -124,11 +126,16 @@ def html_to_cell_list(table_html: str) -> list[TableCell] | None:
             column_nums = list(range(current_column, current_column + colspan))
 
             # Bound the table before the spans are expanded into the occupancy map, so that
-            # oversized spans cannot be accumulated into an unbounded amount of work.
+            # oversized spans cannot be accumulated into an unbounded amount of work. The
+            # running maxima are the dimensions of the dense grid these cells will produce,
+            # which is what a sparse set of widely spaced cells would otherwise inflate.
+            max_row_num = max(max_row_num, row_nums[-1])
+            max_column_num = max(max_column_num, column_nums[-1])
             if (
                 len(table_cells) >= MAX_GRID_CELLS
-                or row_nums[-1] >= MAX_GRID_ROWS
-                or column_nums[-1] >= MAX_GRID_COLUMNS
+                or max_row_num >= MAX_GRID_ROWS
+                or max_column_num >= MAX_GRID_COLUMNS
+                or (max_row_num + 1) * (max_column_num + 1) > MAX_GRID_CELLS
             ):
                 return None
 

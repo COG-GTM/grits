@@ -19,6 +19,7 @@ from grits.conversion import (
     html_to_grids,
 )
 from grits.grits import (
+    MAX_SCORED_CELL_PAIRS,
     MAX_SCORED_CELL_TEXT_LENGTH,
     MAX_SCORED_GRID_CELLS,
     MAX_SCORED_GRID_COLUMNS,
@@ -1172,6 +1173,13 @@ class TestSpanLimits:
         with pytest.raises(ValueError, match="exceeds the supported maximum"):
             cell_list_to_grid_top(cell_list)
 
+    def test_sparse_oversized_table_returns_none(self):
+        # Two cells whose spans cover more than MAX_GRID_CELLS grid positions without
+        # either dimension reaching its own limit.
+        html = '<table><tr><td rowspan="500">x</td><td colspan="500">y</td></tr></table>'
+        assert html_to_cell_list(html) is None
+        assert html_to_grids(html) is None
+
     def test_oversized_cell_count_grid_raises(self):
         num_rows = MAX_GRID_CELLS // 100 + 1
         cell_list = [TableCell(row_nums=[num_rows - 1], column_nums=[99], cell_text="x")]
@@ -1199,6 +1207,18 @@ class TestScorerLimits:
         grid = [["x"] * (MAX_SCORED_GRID_CELLS // num_rows) for _ in range(num_rows)]
         fscore, precision, recall = grits_con(grid, grid)
         assert (fscore, precision, recall) == (1.0, 1.0, 1.0)
+
+    def test_too_many_cell_pairs_is_not_scored(self):
+        # Each grid is within the per-grid cell limit, but the reward precomputation would
+        # materialize more than MAX_SCORED_CELL_PAIRS entries.
+        num_cells = 2 * MAX_SCORED_CELL_PAIRS // 1000
+        true_grid = [["x"] * (num_cells // 10) for _ in range(10)]
+        pred_grid = [["y"] * (num_cells // 10) for _ in range(10)]
+        assert (len(true_grid) * len(true_grid[0])) <= MAX_SCORED_GRID_CELLS
+        start = time.perf_counter()
+        with pytest.raises(ValueError, match="cell pairs"):
+            grits_con(true_grid, pred_grid)
+        assert time.perf_counter() - start < 5.0
 
     def test_oversized_cell_text_is_not_scored(self):
         grid = [["x" * (MAX_SCORED_CELL_TEXT_LENGTH + 1)]]

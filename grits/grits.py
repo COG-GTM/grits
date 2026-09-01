@@ -25,6 +25,12 @@ MAX_SCORED_GRID_ROWS = 1_000
 MAX_SCORED_GRID_COLUMNS = 1_000
 MAX_SCORED_GRID_CELLS = 10_000
 
+# Maximum number of cell pairs the reward precomputation may materialize, i.e. the product of the
+# two grids' cell counts. Bounding each grid alone is not enough: two grids at MAX_SCORED_GRID_CELLS
+# would produce 10^8 pairs. A 10^6 bound covers e.g. two 1,000-cell tables scored against each
+# other, which is already far larger than tables in real documents.
+MAX_SCORED_CELL_PAIRS = 1_000_000
+
 # Maximum length of a single cell's text passed to lcs_similarity, whose runtime is the product
 # of the two string lengths. Cells in real tables hold at most a sentence or two of text.
 MAX_SCORED_CELL_TEXT_LENGTH = 10_000
@@ -273,6 +279,23 @@ def _get_n_cols(grid: list[list[Any]]) -> int:
     return n_cols
 
 
+def _validate_scored_cell_pairs(num_true_cells: int, num_pred_cells: int) -> None:
+    """Check that scoring two grids against each other stays within the reward precompute bound.
+
+    Args:
+        num_true_cells: Number of cells in the ground truth grid.
+        num_pred_cells: Number of cells in the predicted grid.
+
+    Raises:
+        ValueError: If the number of cell pairs exceeds MAX_SCORED_CELL_PAIRS.
+    """
+    if num_true_cells * num_pred_cells > MAX_SCORED_CELL_PAIRS:
+        raise ValueError(
+            f"scoring {num_true_cells} cells against {num_pred_cells} cells exceeds the maximum "
+            f"of {MAX_SCORED_CELL_PAIRS} cell pairs"
+        )
+
+
 def _validate_scored_grid_size(num_rows: int, num_columns: int) -> None:
     """Check that a grid is small enough to score.
 
@@ -329,7 +352,8 @@ def factored_2dmss(
         GritsMatchingResult with the scoring results.
 
     Raises:
-        ValueError: If either grid exceeds the maximum scorable size.
+        ValueError: If either grid exceeds the maximum scorable size, or if the reward
+            precomputation would exceed MAX_SCORED_CELL_PAIRS cell pairs.
     """
     true_grid_n_rows = len(true_grid)
     true_grid_n_cols = _get_n_cols(true_grid.tolist())
@@ -365,6 +389,8 @@ def factored_2dmss(
                 pred_grid_scores=grid_scores,
                 is_exact_match=is_exact_match,
             )
+
+    _validate_scored_cell_pairs(num_true_cells, num_pred_cells)
 
     pre_computed_rewards = {}
     transpose_rewards = {}
