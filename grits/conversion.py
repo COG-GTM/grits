@@ -4,6 +4,26 @@ import dataclasses
 from typing import Any
 import xml.etree.ElementTree as ET
 
+from defusedxml import DefusedXmlException
+import defusedxml.ElementTree as defused_ET
+
+
+# Maximum size, in bytes, of an HTML table accepted by html_to_cell_list. Tables in real
+# documents serialize to at most a few tens of kilobytes, so 1 MB leaves ample headroom
+# while bounding the amount of untrusted markup that is parsed.
+MAX_TABLE_HTML_BYTES = 1_000_000
+
+# Maximum value accepted for a single cell's rowspan or colspan attribute. Cells in real
+# tables span a handful of rows or columns; 1,000 is far beyond any legitimate table.
+MAX_CELL_SPAN = 1_000
+
+# Maximum dimensions of the dense grid materialized from a list of cells. Tables in real
+# documents have tens of rows and columns, so these bounds leave one to two orders of
+# magnitude of headroom while keeping the allocated grid small.
+MAX_GRID_ROWS = 1_000
+MAX_GRID_COLUMNS = 1_000
+MAX_GRID_CELLS = 100_000
+
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class TableCell:
@@ -59,17 +79,24 @@ def html_to_cell_list(table_html: str) -> list[TableCell] | None:
 
     Returns:
         A list of TableCell objects with row_nums, column_nums, is_column_header, and cell_text,
-        or None if the HTML cannot be parsed.
+        or None if the HTML cannot be parsed, is larger than MAX_TABLE_HTML_BYTES, declares a
+        cell span that is not a positive integer no greater than MAX_CELL_SPAN, or describes a
+        table larger than MAX_GRID_ROWS x MAX_GRID_COLUMNS or MAX_GRID_CELLS cells.
     """
-    try:
-        tree = ET.fromstring(table_html)
-    except ET.ParseError:
+    if len(table_html.encode("utf-8")) > MAX_TABLE_HTML_BYTES:
         return None
 
-    table_cells = []
+    try:
+        tree = defused_ET.fromstring(table_html)
+    except (ET.ParseError, DefusedXmlException):
+        return None
+
+    table_cells: list[TableCell] = []
 
     occupied_columns_by_row: defaultdict[int, set[int]] = defaultdict(set)
     current_row = -1
+    max_row_num = -1
+    max_column_num = -1
 
     # DFS traversal of the HTML tree to extract cell (td/th) elements
     stack = []
@@ -81,14 +108,11 @@ def html_to_cell_list(table_html: str) -> list[TableCell] | None:
             current_row += 1
 
         if current.tag == "td" or current.tag == "th":
-            if "colspan" in current.attrib:
-                colspan = int(current.attrib["colspan"])
-            else:
-                colspan = 1
-            if "rowspan" in current.attrib:
-                rowspan = int(current.attrib["rowspan"])
-            else:
-                rowspan = 1
+            try:
+                colspan = _parse_span(current.attrib.get("colspan", "1"))
+                rowspan = _parse_span(current.attrib.get("rowspan", "1"))
+            except ValueError:
+                return None
             row_nums = list(range(current_row, current_row + rowspan))
             try:
                 max_occupied_column = max(occupied_columns_by_row[current_row])
@@ -100,6 +124,21 @@ def html_to_cell_list(table_html: str) -> list[TableCell] | None:
             except ValueError:
                 current_column = 0
             column_nums = list(range(current_column, current_column + colspan))
+
+            # Bound the table before the spans are expanded into the occupancy map, so that
+            # oversized spans cannot be accumulated into an unbounded amount of work. The
+            # running maxima are the dimensions of the dense grid these cells will produce,
+            # which is what a sparse set of widely spaced cells would otherwise inflate.
+            max_row_num = max(max_row_num, row_nums[-1])
+            max_column_num = max(max_column_num, column_nums[-1])
+            if (
+                len(table_cells) >= MAX_GRID_CELLS
+                or max_row_num >= MAX_GRID_ROWS
+                or max_column_num >= MAX_GRID_COLUMNS
+                or (max_row_num + 1) * (max_column_num + 1) > MAX_GRID_CELLS
+            ):
+                return None
+
             for row_num in row_nums:
                 occupied_columns_by_row[row_num].update(column_nums)
 
@@ -118,6 +157,45 @@ def html_to_cell_list(table_html: str) -> list[TableCell] | None:
     return table_cells
 
 
+def _parse_span(span_attribute: str) -> int:
+    """Parse a rowspan/colspan attribute value.
+
+    Args:
+        span_attribute: Raw attribute value from the HTML.
+
+    Returns:
+        The span as an integer.
+
+    Raises:
+        ValueError: If the value is not an integer between 1 and MAX_CELL_SPAN.
+    """
+    span = int(span_attribute)
+    if span < 1 or span > MAX_CELL_SPAN:
+        raise ValueError(f"cell span must be between 1 and {MAX_CELL_SPAN}, got {span}")
+    return span
+
+
+def _validate_grid_size(num_rows: int, num_columns: int) -> None:
+    """Check that a grid about to be allocated is within the supported size bounds.
+
+    Args:
+        num_rows: Number of rows in the grid.
+        num_columns: Number of columns in the grid.
+
+    Raises:
+        ValueError: If the grid exceeds MAX_GRID_ROWS, MAX_GRID_COLUMNS, or MAX_GRID_CELLS.
+    """
+    if (
+        num_rows > MAX_GRID_ROWS
+        or num_columns > MAX_GRID_COLUMNS
+        or num_rows * num_columns > MAX_GRID_CELLS
+    ):
+        raise ValueError(
+            f"grid of {num_rows}x{num_columns} cells exceeds the supported maximum of "
+            f"{MAX_GRID_ROWS}x{MAX_GRID_COLUMNS} and {MAX_GRID_CELLS} cells"
+        )
+
+
 def _cell_list_to_grid(cell_list: list[TableCell], key: str, default_value: Any) -> list[list[Any]]:
     """Convert from a list of TableCells to a matrix of grid cell features.
 
@@ -130,11 +208,15 @@ def _cell_list_to_grid(cell_list: list[TableCell], key: str, default_value: Any)
 
     Returns:
         A 2D list (grid) of cell features indexed by [row][column].
+
+    Raises:
+        ValueError: If the resulting grid would exceed the supported size bounds.
     """
     if len(cell_list) == 0:
         return [[]]
     num_rows = max([max(cell.row_nums) for cell in cell_list]) + 1
     num_columns = max([max(cell.column_nums) for cell in cell_list]) + 1
+    _validate_grid_size(num_rows, num_columns)
     cell_grid = [[default_value for _ in range(num_columns)] for _ in range(num_rows)]
     for cell in cell_list:
         for row_num in cell.row_nums:
@@ -187,11 +269,15 @@ def cell_list_to_grid_top(cell_list: list[TableCell]) -> list[list[Any]]:
 
     Returns:
         A 2D list (grid) of relative span values indexed by [row][column].
+
+    Raises:
+        ValueError: If the resulting grid would exceed the supported size bounds.
     """
     if len(cell_list) == 0:
         return [[]]
     num_rows = max([max(cell.row_nums) for cell in cell_list]) + 1
     num_columns = max([max(cell.column_nums) for cell in cell_list]) + 1
+    _validate_grid_size(num_rows, num_columns)
 
     # Initialize grid with [0, 0, 1, 1] (non-spanning cells) instead of 0.0
     # This handles cases where HTML tables have missing cells
@@ -226,7 +312,7 @@ def html_to_grids(table_html: str) -> dict[str, list[list[Any]]] | None:
 
     Returns:
         A dict with keys "con" and "top" mapping to their respective grids,
-        or None if the HTML cannot be parsed.
+        or None if the HTML cannot be parsed or is rejected by html_to_cell_list.
     """
     cell_list = html_to_cell_list(table_html)
     if cell_list is None:

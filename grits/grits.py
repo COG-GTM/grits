@@ -17,6 +17,25 @@ from .conversion import (
 )
 
 
+# Maximum dimensions of a grid the scorer will accept. factored_2dmss precomputes rewards for
+# every pair of grid cells, which is quartic in the grid dimensions, so the size of the grids
+# must be bounded before scoring starts. Tables in real documents have tens of rows and columns,
+# so a 1,000-row/column, 10,000-cell bound leaves ample headroom for legitimate inputs.
+MAX_SCORED_GRID_ROWS = 1_000
+MAX_SCORED_GRID_COLUMNS = 1_000
+MAX_SCORED_GRID_CELLS = 10_000
+
+# Maximum number of cell pairs the reward precomputation may materialize, i.e. the product of the
+# two grids' cell counts. Bounding each grid alone is not enough: two grids at MAX_SCORED_GRID_CELLS
+# would produce 10^8 pairs. A 10^6 bound covers e.g. two 1,000-cell tables scored against each
+# other, which is already far larger than tables in real documents.
+MAX_SCORED_CELL_PAIRS = 1_000_000
+
+# Maximum length of a single cell's text passed to lcs_similarity, whose runtime is the product
+# of the two string lengths. Cells in real tables hold at most a sentence or two of text.
+MAX_SCORED_CELL_TEXT_LENGTH = 10_000
+
+
 def compute_fscore(
     num_true_positives: float, num_true: int, num_positives: int
 ) -> tuple[float, float, float]:
@@ -260,6 +279,45 @@ def _get_n_cols(grid: list[list[Any]]) -> int:
     return n_cols
 
 
+def _validate_scored_cell_pairs(num_true_cells: int, num_pred_cells: int) -> None:
+    """Check that scoring two grids against each other stays within the reward precompute bound.
+
+    Args:
+        num_true_cells: Number of cells in the ground truth grid.
+        num_pred_cells: Number of cells in the predicted grid.
+
+    Raises:
+        ValueError: If the number of cell pairs exceeds MAX_SCORED_CELL_PAIRS.
+    """
+    if num_true_cells * num_pred_cells > MAX_SCORED_CELL_PAIRS:
+        raise ValueError(
+            f"scoring {num_true_cells} cells against {num_pred_cells} cells exceeds the maximum "
+            f"of {MAX_SCORED_CELL_PAIRS} cell pairs"
+        )
+
+
+def _validate_scored_grid_size(num_rows: int, num_columns: int) -> None:
+    """Check that a grid is small enough to score.
+
+    Args:
+        num_rows: Number of rows in the grid.
+        num_columns: Number of columns in the grid.
+
+    Raises:
+        ValueError: If the grid exceeds MAX_SCORED_GRID_ROWS, MAX_SCORED_GRID_COLUMNS,
+            or MAX_SCORED_GRID_CELLS.
+    """
+    if (
+        num_rows > MAX_SCORED_GRID_ROWS
+        or num_columns > MAX_SCORED_GRID_COLUMNS
+        or num_rows * num_columns > MAX_SCORED_GRID_CELLS
+    ):
+        raise ValueError(
+            f"grid of {num_rows}x{num_columns} cells exceeds the maximum scorable size of "
+            f"{MAX_SCORED_GRID_ROWS}x{MAX_SCORED_GRID_COLUMNS} and {MAX_SCORED_GRID_CELLS} cells"
+        )
+
+
 @dataclasses.dataclass(frozen=True)
 class GritsMatchingResult:
     """Result of computing a GriTS metric for a single pair of grids."""
@@ -292,6 +350,10 @@ def factored_2dmss(
 
     Returns:
         GritsMatchingResult with the scoring results.
+
+    Raises:
+        ValueError: If either grid exceeds the maximum scorable size, or if the reward
+            precomputation would exceed MAX_SCORED_CELL_PAIRS cell pairs.
     """
     true_grid_n_rows = len(true_grid)
     true_grid_n_cols = _get_n_cols(true_grid.tolist())
@@ -299,6 +361,9 @@ def factored_2dmss(
     pred_grid_n_rows = len(pred_grid)
     pred_grid_n_cols = _get_n_cols(pred_grid.tolist())
     num_pred_cells = pred_grid_n_rows * pred_grid_n_cols
+
+    _validate_scored_grid_size(true_grid_n_rows, true_grid_n_cols)
+    _validate_scored_grid_size(pred_grid_n_rows, pred_grid_n_cols)
 
     true_shape = (true_grid_n_rows, true_grid_n_cols)
     pred_shape = (pred_grid_n_rows, pred_grid_n_cols)
@@ -324,6 +389,8 @@ def factored_2dmss(
                 pred_grid_scores=grid_scores,
                 is_exact_match=is_exact_match,
             )
+
+    _validate_scored_cell_pairs(num_true_cells, num_pred_cells)
 
     pre_computed_rewards = {}
     transpose_rewards = {}
@@ -532,6 +599,24 @@ def grits_loc(
     return compute_fscore(result.true_positive_score, num_true_cells, num_pred_cells)
 
 
+def _validate_scored_cell_text_lengths(grid_con: list[list[str]]) -> None:
+    """Check that no cell text in a content grid is too long to score.
+
+    Args:
+        grid_con: Grid of cell text strings.
+
+    Raises:
+        ValueError: If any cell text is longer than MAX_SCORED_CELL_TEXT_LENGTH.
+    """
+    for row in grid_con:
+        for cell_text in row:
+            if len(cell_text) > MAX_SCORED_CELL_TEXT_LENGTH:
+                raise ValueError(
+                    f"cell text of length {len(cell_text)} exceeds the maximum scorable "
+                    f"length of {MAX_SCORED_CELL_TEXT_LENGTH}"
+                )
+
+
 def grits_con_matching(
     true_grid_con: list[list[str]], pred_grid_con: list[list[str]]
 ) -> GritsMatchingResult:
@@ -543,7 +628,13 @@ def grits_con_matching(
 
     Returns:
         GritsMatchingResult with the scoring results.
+
+    Raises:
+        ValueError: If either grid exceeds the maximum scorable size, or contains a cell whose
+            text is longer than MAX_SCORED_CELL_TEXT_LENGTH.
     """
+    _validate_scored_cell_text_lengths(true_grid_con)
+    _validate_scored_cell_text_lengths(pred_grid_con)
     return factored_2dmss(
         np.array(true_grid_con, dtype=object),
         np.array(pred_grid_con, dtype=object),
